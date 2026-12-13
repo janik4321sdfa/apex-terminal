@@ -1,0 +1,142 @@
+name: Runtime Sync
+
+on:
+  schedule:
+    - cron: '3 * * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Run mode'
+        required: true
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - full
+          - hourly
+          - discord-only
+
+concurrency:
+  group: runtime-sync-singleton
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VAULT_KEY: ${{ secrets.VAULT_KEY }}
+      DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+      TERMINAL_PASS: ${{ secrets.TERMINAL_PASS }}
+      APEX_BOOTSTRAP_DIR: ${{ github.workspace }}
+      PYTHONUNBUFFERED: '1'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: 'requirements.txt'
+
+      - name: Install dependencies
+        run: |
+          pip install --quiet -r requirements.txt
+          sudo apt-get update -qq >/dev/null 2>&1
+          sudo apt-get install -y -qq openvpn iproute2 curl >/dev/null 2>&1
+
+      - name: Prepare encrypted workspace
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/rt /tmp/st /tmp/dl /tmp/pg_repo
+          python3 -B bootstrap.py dec vault.bin /tmp/st/vault.tar.gz --key-env VAULT_KEY
+          tar -xzf /tmp/st/vault.tar.gz -C /tmp/rt
+          rm -f /tmp/st/vault.tar.gz
+          chmod +x /tmp/rt/cloud/setup_vpn.sh
+
+      - name: Restore encrypted state
+        run: |
+          set -euo pipefail
+          gh release download live -p "state_a.enc" -p "state_b.enc" -D /tmp/dl --clobber >/dev/null 2>&1
+          python3 -B bootstrap.py dec /tmp/dl/state_a.enc /tmp/dl/paper.db.gz --key-env VAULT_KEY
+          python3 -B bootstrap.py dec /tmp/dl/state_b.enc /tmp/dl/targets_state.tar.gz --key-env VAULT_KEY
+          rm -f /tmp/dl/state_a.enc /tmp/dl/state_b.enc
+          python3 -B /tmp/rt/cloud/pack_state.py unpack-live --in-dir /tmp/dl --v7-root /tmp/rt/v7 >/dev/null 2>&1
+          rm -rf /tmp/dl/*
+
+      - name: Checkout static pages data
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch gh-pages "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" /tmp/pg_repo >/dev/null 2>&1
+
+      - name: Execute scheduled cycle
+        run: |
+          set -euo pipefail
+          MODE="${{ github.event.inputs.mode || 'auto' }}"
+          FETCH_FULL='bash -c "set -euo pipefail; mkdir -p /tmp/dl_f; gh release download base-v1 -p base.enc -D /tmp/dl_f --clobber >/dev/null 2>&1; python3 -B \"$GITHUB_WORKSPACE/bootstrap.py\" dec /tmp/dl_f/base.enc /tmp/dl_f/base.tar.gz --key-env VAULT_KEY; python3 -B /tmp/rt/cloud/pack_state.py unpack-frozen --in-tgz /tmp/dl_f/base.tar.gz --frozen-root /tmp/rt/_frozen >/dev/null 2>&1; rm -f /tmp/dl_f/base.enc /tmp/dl_f/base.tar.gz; gh release download live -p state_c.enc -D /tmp/dl_f --clobber >/dev/null 2>&1; python3 -B \"$GITHUB_WORKSPACE/bootstrap.py\" dec /tmp/dl_f/state_c.enc /tmp/dl_f/h1_delta.tar.gz --key-env VAULT_KEY; python3 -B /tmp/rt/cloud/pack_state.py unpack-live --in-dir /tmp/dl_f --v7-root /tmp/rt/v7 >/dev/null 2>&1; rm -rf /tmp/dl_f"'
+          FETCH_DELTA='bash -c "set -euo pipefail; mkdir -p /tmp/dl_d; gh release download live -p state_c.enc -D /tmp/dl_d --clobber >/dev/null 2>&1; python3 -B \"$GITHUB_WORKSPACE/bootstrap.py\" dec /tmp/dl_d/state_c.enc /tmp/dl_d/h1_delta.tar.gz --key-env VAULT_KEY; python3 -B /tmp/rt/cloud/pack_state.py unpack-live --in-dir /tmp/dl_d --v7-root /tmp/rt/v7 >/dev/null 2>&1; rm -rf /tmp/dl_d"'
+
+          python3 -X utf8 -B /tmp/rt/cloud/run_cycle.py \
+            --mode "$MODE" \
+            --quiet \
+            --fetch-full-cmd "$FETCH_FULL" \
+            --fetch-delta-cmd "$FETCH_DELTA" \
+            --export-pages-dir /tmp/pg_repo/data \
+            --summary-out /tmp/st/summary.json
+
+      - name: Persist encrypted state
+        run: |
+          set -euo pipefail
+          STATE_CHANGED=$(python3 -c "import json; d=json.load(open('/tmp/st/summary.json')); print('1' if d.get('state_changed') else '0')")
+          DELTA_CHANGED=$(python3 -c "import json; d=json.load(open('/tmp/st/summary.json')); print('1' if d.get('delta_changed') else '0')")
+          if [ "$STATE_CHANGED" = "1" ]; then
+            mkdir -p /tmp/out_s
+            if [ "$DELTA_CHANGED" = "1" ]; then
+              python3 -B /tmp/rt/cloud/pack_state.py pack-live --v7-root /tmp/rt/v7 --out-dir /tmp/out_s --include-delta >/dev/null 2>&1
+            else
+              python3 -B /tmp/rt/cloud/pack_state.py pack-live --v7-root /tmp/rt/v7 --out-dir /tmp/out_s >/dev/null 2>&1
+            fi
+            python3 -B bootstrap.py enc /tmp/out_s/paper.db.gz /tmp/out_s/state_a.enc --key-env VAULT_KEY
+            python3 -B bootstrap.py enc /tmp/out_s/targets_state.tar.gz /tmp/out_s/state_b.enc --key-env VAULT_KEY
+            ASSETS="/tmp/out_s/state_a.enc /tmp/out_s/state_b.enc"
+            if [ -f /tmp/out_s/h1_delta.tar.gz ]; then
+              python3 -B bootstrap.py enc /tmp/out_s/h1_delta.tar.gz /tmp/out_s/state_c.enc --key-env VAULT_KEY
+              ASSETS="$ASSETS /tmp/out_s/state_c.enc"
+            fi
+            gh release upload live $ASSETS --clobber >/dev/null 2>&1
+            echo "[sync] encrypted state persisted"
+          else
+            echo "[sync] state unchanged"
+          fi
+
+      - name: Publish encrypted dashboard bundle
+        run: |
+          set -euo pipefail
+          PAGES_UPDATED=$(python3 -c "import json; d=json.load(open('/tmp/st/summary.json')); print('1' if d.get('pages_updated') else '0')")
+          if [ "$PAGES_UPDATED" = "1" ]; then
+            cd /tmp/pg_repo
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            # Compact orphan commit keeps gh-pages repository size small forever
+            git checkout --orphan gh-pages-tmp >/dev/null 2>&1
+            git add -A
+            git commit -m "Update encrypted snapshot" >/dev/null 2>&1
+            git branch -M gh-pages-tmp gh-pages
+            git push --force origin gh-pages >/dev/null 2>&1
+            echo "[sync] dashboard bundle published"
+          else
+            echo "[sync] dashboard unchanged"
+          fi
+
+      - name: Cleanup
+        if: always()
+        run: |
+          sudo pkill -9 openvpn 2>/dev/null || true
+          rm -rf /tmp/rt /tmp/st /tmp/dl /tmp/dl_f /tmp/dl_d /tmp/out_s /tmp/pg_repo /tmp/apex_vpn /tmp/apex_bind_ip

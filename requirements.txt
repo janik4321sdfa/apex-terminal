@@ -1,0 +1,6 @@
+numpy>=1.26,<3
+pandas>=2.2,<3
+pyarrow>=17,<22
+scipy>=1.13,<2
+pillow>=10,<13
+cryptography>=43,<55
