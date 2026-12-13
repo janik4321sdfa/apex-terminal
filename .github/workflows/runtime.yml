@@ -80,8 +80,10 @@ jobs:
         run: |
           set -euo pipefail
           MODE="${{ github.event.inputs.mode || 'auto' }}"
-          FETCH_FULL='bash -c "set -euo pipefail; mkdir -p /tmp/dl_f; gh release download base-v1 -p base.enc -D /tmp/dl_f --clobber >/dev/null 2>&1; python3 -B \"$GITHUB_WORKSPACE/bootstrap.py\" dec /tmp/dl_f/base.enc /tmp/dl_f/base.tar.gz --key-env VAULT_KEY; python3 -B /tmp/rt/cloud/pack_state.py unpack-frozen --in-tgz /tmp/dl_f/base.tar.gz --frozen-root /tmp/rt/_frozen >/dev/null 2>&1; rm -f /tmp/dl_f/base.enc /tmp/dl_f/base.tar.gz; gh release download live -p state_c.enc -D /tmp/dl_f --clobber >/dev/null 2>&1; python3 -B \"$GITHUB_WORKSPACE/bootstrap.py\" dec /tmp/dl_f/state_c.enc /tmp/dl_f/h1_delta.tar.gz --key-env VAULT_KEY; python3 -B /tmp/rt/cloud/pack_state.py unpack-live --in-dir /tmp/dl_f --v7-root /tmp/rt/v7 >/dev/null 2>&1; rm -rf /tmp/dl_f"'
-          FETCH_DELTA='bash -c "set -euo pipefail; mkdir -p /tmp/dl_d; gh release download live -p state_c.enc -D /tmp/dl_d --clobber >/dev/null 2>&1; python3 -B \"$GITHUB_WORKSPACE/bootstrap.py\" dec /tmp/dl_d/state_c.enc /tmp/dl_d/h1_delta.tar.gz --key-env VAULT_KEY; python3 -B /tmp/rt/cloud/pack_state.py unpack-live --in-dir /tmp/dl_d --v7-root /tmp/rt/v7 >/dev/null 2>&1; rm -rf /tmp/dl_d"'
+          REPO="${GITHUB_REPOSITORY}"
+          BS="${GITHUB_WORKSPACE}/bootstrap.py"
+          FETCH_FULL="set -eu; mkdir -p /tmp/dl_f; gh release download base-v1 -R \"$REPO\" -p base.enc -D /tmp/dl_f --clobber >/dev/null 2>&1; python3 -B \"$BS\" dec /tmp/dl_f/base.enc /tmp/dl_f/base.tar.gz --key-env VAULT_KEY; python3 -B /tmp/rt/cloud/pack_state.py unpack-frozen --in-tgz /tmp/dl_f/base.tar.gz --frozen-root /tmp/rt/_frozen >/dev/null 2>&1; rm -f /tmp/dl_f/base.enc /tmp/dl_f/base.tar.gz; gh release download live -R \"$REPO\" -p state_c.enc -D /tmp/dl_f --clobber >/dev/null 2>&1; python3 -B \"$BS\" dec /tmp/dl_f/state_c.enc /tmp/dl_f/h1_delta.tar.gz --key-env VAULT_KEY; python3 -B /tmp/rt/cloud/pack_state.py unpack-live --in-dir /tmp/dl_f --v7-root /tmp/rt/v7 >/dev/null 2>&1; rm -rf /tmp/dl_f"
+          FETCH_DELTA="set -eu; mkdir -p /tmp/dl_d; gh release download live -R \"$REPO\" -p state_c.enc -D /tmp/dl_d --clobber >/dev/null 2>&1; python3 -B \"$BS\" dec /tmp/dl_d/state_c.enc /tmp/dl_d/h1_delta.tar.gz --key-env VAULT_KEY; python3 -B /tmp/rt/cloud/pack_state.py unpack-live --in-dir /tmp/dl_d --v7-root /tmp/rt/v7 >/dev/null 2>&1; rm -rf /tmp/dl_d"
 
           PYTHONPATH=/tmp/rt/cloud python3 -X utf8 -B /tmp/rt/cloud/run_cycle.py \
             --mode "$MODE" \
