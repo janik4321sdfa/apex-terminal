@@ -4,9 +4,14 @@ name: Runtime Keeper
 # GitHub's schedule cron is best-effort (observed ~4-6 h gaps), so this job stays alive
 # for ~5h45m, dispatches runtime.yml at HH:02 UTC every hour (H6 close + 90 s grace +
 # margin) and then hands over to a fresh copy of itself (relay chain).
-# workflow_dispatch created with GITHUB_TOKEN DOES start new runs (documented exception).
-# The schedule below is only a resurrection fallback if the relay chain ever breaks;
-# concurrency keeps exactly one active keeper (others wait as pending).
+#
+# Hardening (2026-12-20): a dispatched run can get stuck forever in "queued" with 0 jobs
+# (GitHub glitch, observed on run 50673152083). Therefore every dispatch is VERIFIED:
+# the new run must get a job within a few minutes, otherwise it is dispatched again.
+# The relay hand-over is verified the same way (successor must be running before the
+# old keeper exits). No concurrency group: a fresh keeper exits immediately if another
+# live keeper exists (except its own predecessor), so there is always exactly one.
+# The schedule is only a resurrection fallback if the relay chain ever breaks.
 
 on:
   workflow_dispatch:
@@ -15,12 +20,12 @@ on:
         description: 'Keeper lifetime in minutes (test only)'
         required: false
         default: '345'
+      predecessor:
+        description: 'Run id of the keeper that dispatched this one (internal)'
+        required: false
+        default: ''
   schedule:
-    - cron: '23 */2 * * *'
-
-concurrency:
-  group: runtime-keeper-singleton
-  cancel-in-progress: false
+    - cron: '23 * * * *'
 
 permissions:
   actions: write
@@ -35,24 +40,32 @@ jobs:
       REPO: ${{ github.repository }}
       SELF_RUN_ID: ${{ github.run_id }}
       LIFETIME_MIN: ${{ github.event.inputs.lifetime_min || '345' }}
+      PREDECESSOR: ${{ github.event.inputs.predecessor || '' }}
     steps:
       - name: Hourly dispatcher
         shell: bash
         run: |
           python3 -u - <<'PY'
-          import json, os, time, urllib.request, urllib.error
+          import json, os, time, urllib.request
           from datetime import datetime, timezone, timedelta
 
           TOKEN = os.environ["GH_TOKEN"]
           REPO = os.environ["REPO"]
           API = f"https://api.github.com/repos/{REPO}"
+          SELF = int(os.environ["SELF_RUN_ID"])
+          PRED = int(os.environ["PREDECESSOR"]) if os.environ.get("PREDECESSOR", "").strip().isdigit() else None
           RUNTIME_WF = "runtime.yml"
           KEEPER_WF = "keeper.yml"
           DISPATCH_MINUTE = 2           # HH:02:00 UTC
           LIFETIME_S = int(float(os.environ.get("LIFETIME_MIN") or 345) * 60)  # hand over before 358 min timeout
+          STUCK_AFTER_S = 180           # queued with 0 jobs for this long = stuck run
+          BAD = ("failure", "cancelled", "timed_out", "startup_failure")
+
+          def now():
+              return datetime.now(timezone.utc)
 
           def log(msg):
-              print(f"{datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')} [keeper] {msg}", flush=True)
+              print(f"{now().strftime('%Y-%m-%dT%H:%M:%SZ')} [keeper] {msg}", flush=True)
 
           def api(method, path, body=None):
               data = json.dumps(body).encode() if body is not None else None
@@ -75,6 +88,30 @@ jobs:
                       time.sleep(15 * (i + 1))
               return None
 
+          def ts(s):
+              return datetime.fromisoformat(s.replace("Z", "+00:00"))
+
+          def runs(wf, n=15):
+              d = retry(lambda: api("GET", f"/actions/workflows/{wf}/runs?per_page={n}"), f"list {wf}")
+              return (d or {}).get("workflow_runs", [])
+
+          def job_count(run_id):
+              d = retry(lambda: api("GET", f"/actions/runs/{run_id}/jobs?filter=latest"), "list jobs")
+              return (d or {}).get("total_count", 0)
+
+          def is_alive(r):
+              """Run really executes (or finished OK). A queued run with 0 jobs is NOT alive."""
+              if r["status"] == "completed":
+                  return r.get("conclusion") not in BAD
+              if r["status"] == "in_progress":
+                  return True
+              return job_count(r["id"]) > 0
+
+          def is_stuck(r):
+              return (r["status"] in ("queued", "pending", "requested", "waiting")
+                      and (now() - ts(r["created_at"])).total_seconds() > STUCK_AFTER_S
+                      and job_count(r["id"]) == 0)
+
           def dispatch(wf, inputs=None):
               body = {"ref": "main"}
               if inputs:
@@ -83,40 +120,71 @@ jobs:
               log(f"dispatch {wf} -> {'ok' if ok is not None else 'FAILED'}")
               return ok is not None
 
+          def dispatch_verified(wf, inputs=None, exclude=(), attempts=4, wait_s=240):
+              """Dispatch and confirm a NEW run of wf actually starts; re-dispatch if it gets stuck."""
+              for a in range(1, attempts + 1):
+                  t0 = now() - timedelta(seconds=5)
+                  if not dispatch(wf, inputs):
+                      time.sleep(30)
+                      continue
+                  deadline = time.time() + wait_s
+                  while time.time() < deadline:
+                      time.sleep(20)
+                      new = [r for r in runs(wf) if ts(r["created_at"]) >= t0 and r["id"] not in exclude]
+                      if any(is_alive(r) for r in new):
+                          log(f"{wf} run started (attempt {a}): {[r['id'] for r in new]}")
+                          return True
+                      # legit wait: runtime.yml singleton concurrency behind an executing run
+                      if wf == RUNTIME_WF and any(r["status"] == "in_progress" for r in runs(wf, 5)):
+                          log(f"{wf} queued behind an executing run - ok")
+                          return True
+                  log(f"{wf} dispatch attempt {a} did not start within {wait_s}s (stuck) - retrying")
+              log(f"{wf}: all {attempts} dispatch attempts failed")
+              return False
+
           def already_covered(hour_start):
-              """True if a Runtime Sync run was already created this hour at/after HH:01 (cron or manual)."""
-              d = retry(lambda: api("GET", f"/actions/workflows/{RUNTIME_WF}/runs?per_page=10"), "list runs")
-              if not d:
-                  return False
-              for r in d.get("workflow_runs", []):
-                  c = datetime.fromisoformat(r["created_at"].replace("Z", "+00:00"))
-                  if c >= hour_start + timedelta(minutes=1) and r.get("conclusion") not in ("failure", "cancelled", "timed_out", "startup_failure"):
+              """A Runtime Sync run created this hour at/after HH:01 that really executes."""
+              for r in runs(RUNTIME_WF, 10):
+                  if ts(r["created_at"]) >= hour_start + timedelta(minutes=1) and not is_stuck(r) and r.get("conclusion") not in BAD:
                       return True
               return False
 
-          def next_slot(now):
-              slot = now.replace(minute=DISPATCH_MINUTE, second=0, microsecond=0)
-              if slot <= now:
-                  slot += timedelta(hours=1)
-              return slot
+          def other_live_keeper():
+              for r in runs(KEEPER_WF, 10):
+                  if r["id"] in (SELF, PRED) or r["status"] == "completed":
+                      continue
+                  if r["id"] > SELF:      # only older keepers count; newer ones defer to us
+                      continue
+                  if r["status"] == "in_progress" or job_count(r["id"]) > 0:
+                      return r["id"]
+              return None
+
+          log(f"started (self={SELF}, predecessor={PRED})")
+          other = other_live_keeper()
+          if other:
+              log(f"another live keeper {other} exists - exiting")
+              raise SystemExit(0)
 
           t_end = time.time() + LIFETIME_S
-          log("started")
           while True:
-              now = datetime.now(timezone.utc)
-              slot = next_slot(now)
+              n = now()
+              slot = n.replace(minute=DISPATCH_MINUTE, second=0, microsecond=0)
+              if slot <= n:
+                  slot += timedelta(hours=1)
               if slot.timestamp() > t_end:
                   break
-              wait = (slot - now).total_seconds()
+              wait = (slot - n).total_seconds()
               log(f"next dispatch at {slot.strftime('%H:%M')}Z (in {wait/60:.1f} min)")
               time.sleep(max(0.0, wait))
-              hour_start = slot.replace(minute=0)
-              if already_covered(hour_start):
+              if already_covered(slot.replace(minute=0)):
                   log("hour already covered, skip")
                   continue
-              dispatch(RUNTIME_WF, {"mode": "auto"})
+              dispatch_verified(RUNTIME_WF, {"mode": "auto"})
 
-          # Relay hand-over: the new keeper waits (pending) until this run exits, then takes over.
+          # Relay hand-over: successor must really run before we exit.
           log("lifetime reached, handing over")
-          dispatch(KEEPER_WF)
+          ok = dispatch_verified(KEEPER_WF, {"predecessor": str(SELF)}, exclude=(SELF,))
+          if not ok:
+              log("hand-over FAILED - hourly schedule fallback will resurrect the chain")
+              raise SystemExit(1)
           PY
