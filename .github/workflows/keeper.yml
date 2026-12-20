@@ -1,0 +1,116 @@
+name: Runtime Keeper
+
+# Reliable hourly trigger for "Runtime Sync".
+# GitHub's schedule cron is best-effort (observed ~4-6 h gaps), so this job stays alive
+# for ~5h45m, dispatches runtime.yml at HH:02 UTC every hour (H6 close + 90 s grace +
+# margin) and then hands over to a fresh copy of itself (relay chain).
+# workflow_dispatch created with GITHUB_TOKEN DOES start new runs (documented exception).
+# The schedule below is only a resurrection fallback if the relay chain ever breaks;
+# concurrency keeps exactly one active keeper (others wait as pending).
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 */2 * * *'
+
+concurrency:
+  group: runtime-keeper-singleton
+  cancel-in-progress: false
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  keep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 358
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      SELF_RUN_ID: ${{ github.run_id }}
+    steps:
+      - name: Hourly dispatcher
+        shell: bash
+        run: |
+          python3 -u - <<'PY'
+          import json, os, time, urllib.request, urllib.error
+          from datetime import datetime, timezone, timedelta
+
+          TOKEN = os.environ["GH_TOKEN"]
+          REPO = os.environ["REPO"]
+          API = f"https://api.github.com/repos/{REPO}"
+          RUNTIME_WF = "runtime.yml"
+          KEEPER_WF = "keeper.yml"
+          DISPATCH_MINUTE = 2           # HH:02:00 UTC
+          LIFETIME_S = 345 * 60         # hand over well before the 358 min job timeout
+
+          def log(msg):
+              print(f"{datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')} [keeper] {msg}", flush=True)
+
+          def api(method, path, body=None):
+              data = json.dumps(body).encode() if body is not None else None
+              req = urllib.request.Request(API + path, data=data, method=method, headers={
+                  "Authorization": f"Bearer {TOKEN}",
+                  "Accept": "application/vnd.github+json",
+                  "X-GitHub-Api-Version": "2022-11-28",
+                  "User-Agent": "runtime-keeper",
+              })
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  raw = r.read()
+                  return json.loads(raw) if raw else {}
+
+          def retry(fn, what, tries=5):
+              for i in range(tries):
+                  try:
+                      return fn()
+                  except Exception as e:
+                      log(f"{what} failed (try {i+1}/{tries}): {e}")
+                      time.sleep(15 * (i + 1))
+              return None
+
+          def dispatch(wf, inputs=None):
+              body = {"ref": "main"}
+              if inputs:
+                  body["inputs"] = inputs
+              ok = retry(lambda: api("POST", f"/actions/workflows/{wf}/dispatches", body), f"dispatch {wf}")
+              log(f"dispatch {wf} -> {'ok' if ok is not None else 'FAILED'}")
+              return ok is not None
+
+          def already_covered(hour_start):
+              """True if a Runtime Sync run was already created this hour at/after HH:01 (cron or manual)."""
+              d = retry(lambda: api("GET", f"/actions/workflows/{RUNTIME_WF}/runs?per_page=10"), "list runs")
+              if not d:
+                  return False
+              for r in d.get("workflow_runs", []):
+                  c = datetime.fromisoformat(r["created_at"].replace("Z", "+00:00"))
+                  if c >= hour_start + timedelta(minutes=1) and r.get("conclusion") not in ("failure", "cancelled", "timed_out", "startup_failure"):
+                      return True
+              return False
+
+          def next_slot(now):
+              slot = now.replace(minute=DISPATCH_MINUTE, second=0, microsecond=0)
+              if slot <= now:
+                  slot += timedelta(hours=1)
+              return slot
+
+          t_end = time.time() + LIFETIME_S
+          log("started")
+          while True:
+              now = datetime.now(timezone.utc)
+              slot = next_slot(now)
+              if slot.timestamp() > t_end:
+                  break
+              wait = (slot - now).total_seconds()
+              log(f"next dispatch at {slot.strftime('%H:%M')}Z (in {wait/60:.1f} min)")
+              time.sleep(max(0.0, wait))
+              hour_start = slot.replace(minute=0)
+              if already_covered(hour_start):
+                  log("hour already covered, skip")
+                  continue
+              dispatch(RUNTIME_WF, {"mode": "auto"})
+
+          # Relay hand-over: the new keeper waits (pending) until this run exits, then takes over.
+          log("lifetime reached, handing over")
+          dispatch(KEEPER_WF)
+          PY
